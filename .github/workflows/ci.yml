@@ -1,0 +1,100 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: mvn -B verify
+
+  prove-it:
+    name: the OOMKill actually reproduces
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - run: docker build -t jvm-heap-demo:ci .
+
+      # Everything this repository claims, asserted. A README that describes a
+      # failure nobody re-runs is a README that quietly stops being true.
+
+      - name: the default heap is half the limit on a small container
+        # Not a quarter. Everybody quotes 25% because that is
+        # MaxRAMPercentage, but below roughly 256Mi the JVM applies
+        # MinRAMPercentage, which defaults to 50. Asserting the measured
+        # number rather than the folklore.
+        run: |
+          set -euo pipefail
+          heap=$(docker run --rm --memory=256m jvm-heap-demo:ci report | awk '/maxMemory/ {print $3}')
+          echo "default heap under a 256Mi limit: ${heap} MiB"
+          test "$heap" -ge 100 -a "$heap" -le 140 \
+            || { echo "expected roughly 121 MiB (MinRAMPercentage=50)"; exit 1; }
+
+      - name: and a quarter of it on a large one
+        run: |
+          set -euo pipefail
+          heap=$(docker run --rm --memory=2g jvm-heap-demo:ci report | awk '/maxMemory/ {print $3}')
+          echo "default heap under a 2Gi limit: ${heap} MiB"
+          test "$heap" -ge 460 -a "$heap" -le 560 \
+            || { echo "expected roughly 512 MiB (MaxRAMPercentage=25)"; exit 1; }
+
+      - name: an oversized -Xmx is killed by the kernel with exit 137
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --memory=256m --entrypoint java jvm-heap-demo:ci \
+            -Xmx512m -jar /app/app.jar allocate >/tmp/broken.log 2>&1
+          status=$?
+          set -e
+          echo "exit code: ${status}"
+          test "$status" -eq 137 || { echo "expected 137 (SIGKILL from the OOM killer)"; cat /tmp/broken.log; exit 1; }
+          # The point of the whole repository: nothing in the log explains it.
+          if grep -qi "OutOfMemoryError" /tmp/broken.log; then
+            echo "the log contained an OutOfMemoryError; the kernel did not get there first" >&2
+            exit 1
+          fi
+          echo "killed with no OutOfMemoryError in the log, as expected"
+
+      - name: MaxRAMPercentage gives a diagnosable failure instead
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --memory=256m --entrypoint java jvm-heap-demo:ci \
+            -XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError -jar /app/app.jar allocate \
+            >/tmp/fixed.log 2>&1
+          status=$?
+          set -e
+          echo "exit code: ${status}"
+          test "$status" -eq 3 || { echo "expected 3 from ExitOnOutOfMemoryError"; cat /tmp/fixed.log; exit 1; }
+          grep -q "OutOfMemoryError" /tmp/fixed.log \
+            || { echo "expected the log to name the OutOfMemoryError"; cat /tmp/fixed.log; exit 1; }
+          echo "exited cleanly with the reason in the log"
+
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: install kubeconform
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz \
+            | tar -xz kubeconform
+          sudo install -m 0755 kubeconform /usr/local/bin/
+      - run: kubeconform -strict -summary -ignore-missing-schemas k8s/
+      - uses: ludeeus/action-shellcheck@master
+        with:
+          additional_files: scripts
