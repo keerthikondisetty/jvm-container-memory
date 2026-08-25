@@ -1,0 +1,97 @@
+# The same lesson, in the place it usually bites.
+#
+# Apply this and watch the pod restart:
+#
+#   kubectl apply -f k8s/deployment.yaml
+#   kubectl get pods -w
+#   kubectl describe pod <name> | grep -A3 "Last State"
+#
+# You will see:
+#
+#   Last State:  Terminated
+#     Reason:    OOMKilled
+#     Exit Code: 137
+#
+# and `kubectl logs --previous` will show the allocation counter stopping
+# mid-line with no error. That is the whole problem: the pod's own logs cannot
+# tell you what happened, because the process was killed from outside.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: heap-demo-broken
+  labels:
+    app: heap-demo
+    variant: broken
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: heap-demo
+      variant: broken
+  template:
+    metadata:
+      labels:
+        app: heap-demo
+        variant: broken
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/keerthikondisetty/jvm-container-memory:latest
+          args: ["allocate"]
+          env:
+            # The number that was right on the VM this service came from, and
+            # was carried into the container unchanged.
+            - name: JAVA_TOOL_OPTIONS
+              value: "-Xmx512m"
+          resources:
+            requests:
+              memory: 256Mi
+            limits:
+              # Half what the heap alone believes it has.
+              memory: 256Mi
+
+---
+# The same image with the flags that make it survivable.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: heap-demo-fixed
+  labels:
+    app: heap-demo
+    variant: fixed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: heap-demo
+      variant: fixed
+  template:
+    metadata:
+      labels:
+        app: heap-demo
+        variant: fixed
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/keerthikondisetty/jvm-container-memory:latest
+          args: ["report"]
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              # A percentage, so it follows whatever limit it is given.
+              # ExitOnOutOfMemoryError so heap exhaustion kills the process
+              # rather than leaving it alive and useless, still passing a TCP
+              # health check while every request times out.
+              value: "-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"
+          resources:
+            requests:
+              memory: 256Mi
+            limits:
+              memory: 256Mi
+
+              # requests == limits on purpose. Memory is not compressible: a
+              # pod cannot be throttled back into its request the way it can
+              # for CPU, so a request below the limit means the scheduler
+              # packs the node on the smaller number and the kernel kills
+              # something when everyone grows into the larger one. Equal
+              # values also put the pod in the Guaranteed QoS class, which is
+              # evicted last.
